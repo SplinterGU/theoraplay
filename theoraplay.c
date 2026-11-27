@@ -540,6 +540,15 @@ static int PumpDecoder(TheoraDecoder *ctx, int desired_frames)
     if (!ctx->prepped)
     {
         PrepareDecoder(ctx);
+        /* Modificado para BennuGD: si la cabecera no se puede leer (fichero vacio, no es video...), darlo por terminado.
+           Se reintentaba sin fin y THEORAPLAY_stopDecode() no retornaba nunca. */
+        if (!ctx->prepped)
+        {
+            Mutex_Lock(ctx->lock);
+            ctx->decode_error = !ctx->halt;
+            ctx->thread_done = 1;
+            Mutex_Unlock(ctx->lock);
+        } // if
         return 0;
     } // if
 
