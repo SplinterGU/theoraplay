@@ -206,6 +206,12 @@ static unsigned char *ConvertVideoFrame420ToIYUV(const THEORAPLAY_Allocator *all
 #endif
 #include "theoraplay_cvtrgb.h"
 
+// BennuGD: BGRA con SSE2 (mismos pixeles que la version en C).
+#if defined(__SSE2__) && !defined(THEORAPLAY_NO_SSE2)
+#define THEORAPLAY_HAVE_SSE2_BGRA 1
+#include "theoraplay_cvtbgra_sse2.h"
+#endif
+
 // !!! FIXME: these volatiles really need to become atomics.
 typedef struct TheoraDecoder
 {
@@ -1031,7 +1037,11 @@ THEORAPLAY_Decoder *THEORAPLAY_startDecode(THEORAPLAY_Io *io,
 
         VIDCVT(RGB)
         VIDCVT(RGBA)
+#ifdef THEORAPLAY_HAVE_SSE2_BGRA
+        case THEORAPLAY_VIDFMT_BGRA: vidcvt = ConvertVideoFrame420ToBGRA_SSE2; break;
+#else
         VIDCVT(BGRA)
+#endif
         VIDCVT(RGB565)
         #undef VIDCVT
         default: goto startdecode_failed;  // invalid/unsupported format.
