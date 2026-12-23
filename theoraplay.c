@@ -43,7 +43,18 @@
 
 #include "theoraplay.h"
 #include "theora/theoradec.h"
+#ifdef THEORAPLAY_TREMOR
+/* integer Vorbis decoder (libvorbisidec), where the program already links it and libvorbis would define the same symbols */
+#include "tremor/ivorbiscodec.h"
+typedef ogg_int32_t VorbisSample;
+#define VORBIS_TO_FLOAT(v) ((v) * (1.0f / 16777216.0f))   /* 24 bits of fraction */
+#define AUDIO_TIME(dsp, gp) ((gp) < 0 ? -1.0 : (double) (gp) / (dsp)->vi->rate)
+#else
 #include "vorbis/codec.h"
+typedef float VorbisSample;
+#define VORBIS_TO_FLOAT(v) (v)
+#define AUDIO_TIME(dsp, gp) vorbis_granule_time(dsp, gp)
+#endif
 
 #define THEORAPLAY_INTERNAL 1
 
@@ -638,7 +649,7 @@ static int PumpDecoder(TheoraDecoder *ctx, int desired_frames)
                         {
                             if (serialno != ctx->vserialno)
                                 continue;
-                            ms = (unsigned long) (vorbis_granule_time(&ctx->vdsp, ctx->granulepos) * 1000.0);
+                            ms = (unsigned long) (AUDIO_TIME(&ctx->vdsp, ctx->granulepos) * 1000.0);
                         } // else
 
                         if ((ms < targetms) && ((targetms - ms) >= 500) && ((targetms - ms) <= 1000))   // !!! FIXME: tweak this number?
@@ -676,9 +687,9 @@ static int PumpDecoder(TheoraDecoder *ctx, int desired_frames)
         //  loop to one video frame and as much audio as we can eat.
         while (!ctx->halt && ctx->vpackets)
         {
-            const double audiotime = vorbis_granule_time(&ctx->vdsp, ctx->vdsp.granulepos);
+            const double audiotime = AUDIO_TIME(&ctx->vdsp, ctx->vdsp.granulepos);
             const unsigned int playms = (unsigned int) (audiotime * 1000.0);
-            float **pcm = NULL;
+            VorbisSample **pcm = NULL;
             int frames;
 
             if (ctx->current_seek_generation != ctx->seek_generation)
@@ -721,7 +732,7 @@ static int PumpDecoder(TheoraDecoder *ctx, int desired_frames)
                     for (frameidx = 0; frameidx < frames; frameidx++)
                     {
                         for (chanidx = 0; chanidx < channels; chanidx++)
-                            *(samples++) = pcm[chanidx][frameidx];
+                            *(samples++) = VORBIS_TO_FLOAT(pcm[chanidx][frameidx]);
                     } // for
 
                     //printf("Decoded %d frames of audio.\n", (int) frames);
