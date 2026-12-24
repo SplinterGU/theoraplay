@@ -24,6 +24,15 @@
 #define THEORAPLAY_ONLY_SINGLE_THREADED 1
 #define THEORAPLAY_THREAD_T    int
 #define THEORAPLAY_MUTEX_T     int
+#elif defined(__lv2ppu__)
+// PlayStation 3: the system's own threads. The pthread library of PSL1GHT finds the data of a thread by the low 8 bits
+//  of its id, and joining a thread that had already ended frees the data of the running one that got the same slot.
+#include <sys/thread.h>
+#include <sys/mutex.h>
+#include <unistd.h>
+#define sleepms(x) usleep((x) * 1000)
+#define THEORAPLAY_THREAD_T    sys_ppu_thread_t
+#define THEORAPLAY_MUTEX_T     sys_mutex_t
 #else
 #include <pthread.h>
 #include <unistd.h>
@@ -240,6 +249,8 @@ typedef struct TheoraDecoder
     volatile unsigned int prepped;
     volatile unsigned int videocount;  // currently buffered frames.
     volatile unsigned int audioms;  // currently buffered audio samples.
+    unsigned int video_end_ms;  // time of the last video frame decoded.
+    unsigned int audio_end_ms;  // time up to which audio has been decoded.
     volatile int hasvideo;
     volatile int hasaudio;
     volatile int decode_error;
@@ -345,6 +356,49 @@ static inline void Mutex_Lock(THEORAPLAY_MUTEX_T mutex)
 static inline void Mutex_Unlock(THEORAPLAY_MUTEX_T mutex)
 {
     ReleaseMutex(mutex);
+}
+#elif defined(__lv2ppu__)
+#define THEORAPLAY_PS3_PRIORITY  1001     // the default one
+#define THEORAPLAY_PS3_STACK     0x20000
+
+static void *WorkerThread(void *_this);
+static void Thread_Entry(void *ctx)
+{
+    WorkerThread(ctx);
+    sysThreadExit(0);
+}
+static inline int Thread_Create(TheoraDecoder *ctx, void *(*routine) (void*))
+{
+    (void) routine;  // always WorkerThread
+    return sysThreadCreate(&ctx->worker, Thread_Entry, ctx, THEORAPLAY_PS3_PRIORITY, THEORAPLAY_PS3_STACK, THREAD_JOINABLE, (char *) "theoraplay");
+}
+static inline void Thread_Join(THEORAPLAY_THREAD_T thread)
+{
+    u64 retval;
+    sysThreadJoin(thread, &retval);
+}
+static inline THEORAPLAY_MUTEX_T Mutex_Create(TheoraDecoder *ctx)
+{
+    sys_mutex_attr_t attr;
+    sys_mutex_t mutex = 0;
+    (void) ctx;
+    memset(&attr, '\0', sizeof (attr));
+    sysMutexAttrInitialize(attr);
+    return (sysMutexCreate(&mutex, &attr) == 0) ? mutex : 0;
+}
+static inline void Mutex_Destroy(TheoraDecoder *ctx, THEORAPLAY_MUTEX_T mutex)
+{
+    (void) ctx;
+    if (mutex)
+        sysMutexDestroy(mutex);
+}
+static inline void Mutex_Lock(THEORAPLAY_MUTEX_T mutex)
+{
+    sysMutexLock(mutex, 0);
+}
+static inline void Mutex_Unlock(THEORAPLAY_MUTEX_T mutex)
+{
+    sysMutexUnlock(mutex);
 }
 #else
 static inline int Thread_Create(TheoraDecoder *ctx, void *(*routine) (void*))
@@ -550,6 +604,15 @@ cleanup:  // we will do actual cleanup when closing the decoder.
 }
 
 // This massive function is where all the effort happens.
+// How far ahead of the video the audio is decoded while the video queue is full.
+#define THEORAPLAY_AUDIO_LEAD_MS 1000
+
+static int AudioIsBehind(const TheoraDecoder *ctx)
+{
+    return ctx->vpackets && ctx->tpackets && (ctx->audio_end_ms < ctx->video_end_ms + THEORAPLAY_AUDIO_LEAD_MS);
+} // AudioIsBehind
+
+// desired_frames == 0 decodes audio only: the video packets read on the way stay compressed in their Ogg stream.
 static int PumpDecoder(TheoraDecoder *ctx, int desired_frames)
 {
     int had_new_video_frames = 0;
@@ -572,7 +635,9 @@ static int PumpDecoder(TheoraDecoder *ctx, int desired_frames)
     if (ctx->thread_done)
         return 0;
 
-    while (!ctx->halt && !ctx->eos && (desired_frames > 0))
+    const int audio_only = (desired_frames == 0);
+
+    while (!ctx->halt && !ctx->eos && (audio_only ? AudioIsBehind(ctx) : (desired_frames > 0)))
     {
         int need_pages = 0;  // need more Ogg pages?
 
@@ -738,6 +803,7 @@ static int PumpDecoder(TheoraDecoder *ctx, int desired_frames)
                     //printf("Decoded %d frames of audio.\n", (int) frames);
                     Mutex_Lock(ctx->lock);
                     ctx->audioms += item->playms;
+                    ctx->audio_end_ms = playms + (unsigned int) (((ogg_int64_t) frames * 1000) / ctx->vinfo.rate);
                     if (ctx->audiolisttail)
                     {
                         assert(ctx->audiolist);
@@ -759,8 +825,8 @@ static int PumpDecoder(TheoraDecoder *ctx, int desired_frames)
                 // try to feed another packet to the Vorbis stream...
                 if (ogg_stream_packetout(&ctx->vstream, &ctx->packet) <= 0)
                 {
-                    if (!ctx->tpackets)
-                        need_pages = 1; // no video, get more pages now.
+                    if (!ctx->tpackets || audio_only)
+                        need_pages = 1; // no video, or only audio is wanted: get more pages now.
                     break;  // we'll get more pages when the video catches up.
                 } // if
                 else
@@ -771,7 +837,7 @@ static int PumpDecoder(TheoraDecoder *ctx, int desired_frames)
             } // else
         } // while
 
-        if (!ctx->halt && ctx->tpackets && (ctx->current_seek_generation == ctx->seek_generation))
+        if (!ctx->halt && !audio_only && ctx->tpackets && (ctx->current_seek_generation == ctx->seek_generation))
         {
             // Theora, according to example_player.c, is
             //  "one [packet] in, one [frame] out."
@@ -803,6 +869,7 @@ static int PumpDecoder(TheoraDecoder *ctx, int desired_frames)
                             if (item == NULL) goto cleanup;
                             item->seek_generation = ctx->current_seek_generation;
                             item->playms = playms;
+                            ctx->video_end_ms = playms;
                             item->fps = ctx->fps;
                             item->width = ctx->tinfo.pic_width;
                             item->height = ctx->tinfo.pic_height;
@@ -849,7 +916,12 @@ static int PumpDecoder(TheoraDecoder *ctx, int desired_frames)
         {
             const int rc = FeedMoreOggData(ctx->io, &ctx->sync);
             if (rc == 0)
+            {
+                // when only reading ahead for audio, the video still has packets to decode: not the end yet.
+                if (audio_only)
+                    break;
                 ctx->eos = 1;  // end of stream
+            } // if
             else if (rc < 0)
                 goto cleanup;  // i/o error, etc.
             else
@@ -889,7 +961,13 @@ static void *WorkerThread(void *_this)
                 go_on = !ctx->halt && (ctx->videocount >= ctx->maxframes);
                 Mutex_Unlock(ctx->lock);
                 if (go_on)
+                {
+                    // the video queue is full, but the audio must not wait for it to drain.
+                    PumpDecoder(ctx, 0);
+                    if (ctx->thread_done)
+                        break;
                     sleepms(10);
+                } // if
             } // while
             //printf("Awake!\n");
         } // if
